@@ -10,10 +10,10 @@
   refreshes system information every three seconds. Monitoring is read-only;
   maintenance actions run only after you select an action and confirm it.
 .EXAMPLE
-  .\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1
+  .\SYSTEM-Health-Dashboard-V5.ps1
   Starts the dashboard on 127.0.0.1 (default port 8765) and opens your browser.
 .EXAMPLE
-  .\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1 -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser
+  .\SYSTEM-Health-Dashboard-V5.ps1 -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser
   Starts the listener without opening a browser, for use with a service wrapper.
 .PARAMETER ListenAddress
   Default 127.0.0.1. Use a server's LAN IP or 0.0.0.0 only if you understand firewall exposure.
@@ -24,11 +24,11 @@
 .PARAMETER NoBrowser
   Do not launch a browser when starting the dashboard (useful for services).
 .EXAMPLE
-  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\SYSTEM-Health-Dashboard-V5.ps1
 .EXAMPLE
-  .\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1 -ListenAddress 192.168.1.20 -Port 8765 -AccessToken "use-a-long-random-secret"
+  .\SYSTEM-Health-Dashboard-V5.ps1 -ListenAddress 192.168.1.20 -Port 8765 -AccessToken "use-a-long-random-secret"
 .EXAMPLE
-  Get-Help .\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1 -Full
+  Get-Help .\SYSTEM-Health-Dashboard-V5.ps1 -Full
   Displays the complete command help and usage examples.
 .NOTES
   Monitoring is read-only. Maintenance buttons run only listed safe commands.

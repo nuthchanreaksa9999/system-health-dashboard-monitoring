@@ -6,7 +6,7 @@ Operator procedure for installing the dashboard as a Windows service and making 
 >
 > **Security boundary:** Keep the PowerShell listener on `127.0.0.1:8765`. Users connect only to the HTTPS IIS site with Windows Authentication and AD group authorization. For viewer-only access, IIS must deny `/api/action`; hiding the page's maintenance controls is not sufficient. The backend does not receive each viewer's AD identity, and any action that reaches it runs as the service identity.
 >
-> **Isolation:** This deployment package is separate from the dashboard runtime. The active `SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1` in the project root is the source to stage on the approved server; this runbook does not require editing it. Older `PC-`-named scripts and the legacy PC-branded deck are not deployment targets.
+> **Isolation:** This deployment package is separate from the dashboard runtime. The active `SYSTEM-Health-Dashboard-V5.ps1` in the project root is the source to stage on the approved server; this runbook does not require editing it. Older `PC-`-named scripts and the legacy PC-branded deck are not deployment targets.
 
 ## Deployment record and placeholders
 
@@ -19,7 +19,7 @@ Replace every angle-bracket placeholder with an approved value before running co
 | Domain NetBIOS name | `<DOMAIN>` |
 | Dedicated service identity | `<DOMAIN>\<SERVICE_ACCOUNT>` (or approved gMSA) |
 | AD viewer security group | `<DOMAIN>\<DASHBOARD_VIEWER_GROUP>` |
-| Dashboard source path approved by change control | `<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1` |
+| Dashboard source path approved by change control | `<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5.ps1` |
 | Approved NSSM executable | `<APPROVED_NSSM_PATH>\nssm.exe` |
 | Public IIS DNS name | `<DASHBOARD_FQDN>` |
 | HTTPS certificate | `<CERTIFICATE_THUMBPRINT>` / `<CERTIFICATE_OWNER>` |
@@ -60,7 +60,7 @@ IIS is the only network-facing entry point. The IIS backend target is fixed at `
 ### Host and source checks
 
 1. Confirm the target is Windows Server with Windows PowerShell 5.1 and approved access to install/configure the service and IIS.
-2. Verify the approved source file is exactly `SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1`; do not substitute `PC-Health-Dashboard-V4.ps1`, `PC-Health-Dashboard-V5.ps1`, or a legacy guide.
+2. Verify the approved source file is exactly `SYSTEM-Health-Dashboard-V5.ps1`; do not substitute `PC-Health-Dashboard-V4.ps1`, `PC-Health-Dashboard-V5.ps1`, or a legacy guide.
 3. Confirm the source is reviewed and staged through the approved software/change process. Record its approved path and, if required by policy, its hash/signature validation in the change record.
 4. Verify TCP port `8765` is available on the target before service installation. Resolve an existing listener with its owner; do not stop another service without approval.
 5. Confirm the AD group, service identity, IIS hostname, certificate, network scope, and approved NSSM path are all known. Stop here if any required value or owner is missing.
@@ -91,7 +91,7 @@ $service = 'SYSTEMHealthDashboard'
 $serviceAccount = '<DOMAIN>\<SERVICE_ACCOUNT>'
 $installRoot = Join-Path $env:ProgramFiles 'SYSTEMHealthDashboard'
 $logRoot = Join-Path $env:ProgramData 'SYSTEMHealthDashboard'
-$sourcePath = '<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1'
+$sourcePath = '<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5.ps1'
 $nssm = '<APPROVED_NSSM_PATH>\nssm.exe'
 
 if (-not (Test-Path -LiteralPath $sourcePath)) { throw "Approved dashboard source not found: $sourcePath" }
@@ -140,7 +140,7 @@ netsh http show urlacl url=http://127.0.0.1:8765/
 In the same elevated PowerShell session, use only the organization-approved NSSM executable. The following installs the wrapper and configures automatic startup and a process restart after an unexpected exit; do not rerun `install` if the service already exists.
 
 ```powershell
-$scriptPath = Join-Path $installRoot 'SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1'
+$scriptPath = Join-Path $installRoot 'SYSTEM-Health-Dashboard-V5.ps1'
 $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 & $nssm install $service $powershell

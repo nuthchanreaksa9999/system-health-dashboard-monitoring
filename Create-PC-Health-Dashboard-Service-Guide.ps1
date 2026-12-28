@@ -126,7 +126,7 @@ try {
     Add-Card $s 'SERVER' 'Windows Server with Windows PowerShell 5.1. Confirm port 8765 is free and the host is approved for monitoring.' 42 118 278 145 $colors.Blue 13
     Add-Card $s 'SERVICE IDENTITY' 'Use a dedicated least-privilege account (or approved gMSA). Grant only Log on as a service and required local read/log permissions; avoid LocalSystem and local admin.' 340 118 278 145 $colors.Cyan 12
     Add-Card $s 'APPROVED WRAPPER' 'Use an organization-approved NSSM build from a trusted source; verify its signature/hash and keep it in a protected folder.' 638 118 278 145 $colors.Green 12
-    Add-Card $s 'DASHBOARD FILE' 'Copy SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1 to a stable, administrator-writable / service-readable folder.' 42 285 278 145 $colors.Cyan 12
+    Add-Card $s 'DASHBOARD FILE' 'Copy SYSTEM-Health-Dashboard-V5.ps1 to a stable, administrator-writable / service-readable folder.' 42 285 278 145 $colors.Cyan 12
     Add-Card $s 'HTTP.SYS ACCESS' 'Reserve http://127.0.0.1:8765/ for the service identity with netsh http add urlacl. Do not grant a broad wildcard reservation.' 340 285 278 145 $colors.Blue 12
     Add-Card $s 'REMOTE AD USERS' 'For browser access, IIS needs HTTPS, Windows Authentication, URL Authorization, URL Rewrite, ARR, and a dedicated AD viewer group.' 638 285 278 145 $colors.Gold 12
     Add-Text $s 'The PowerShell listener uses HTTP. Never publish port 8765 directly to a network or the Internet.' 48 452 870 28 14 $colors.Red $true | Out-Null
@@ -138,7 +138,7 @@ try {
     $prepareCommands = @(
         '$install = "C:\Program Files\SYSTEMHealthDashboard"',
         '$logs = Join-Path $env:ProgramData "SYSTEMHealthDashboard"',
-        '$source = "<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1"',
+        '$source = "<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5.ps1"',
         'New-Item -ItemType Directory -Force -Path $install,$logs',
         'Copy-Item $source $install'
     )
@@ -158,7 +158,7 @@ try {
     Add-Text $s "netsh http show urlacl url=http://127.0.0.1:8765/" 361 281 240 55 11 $colors.White | Out-Null
     Add-Card $s '3  TEST AS SERVICE IDENTITY' 'Run the same PowerShell command/configuration that the service will use. Open the local URL on the server, confirm a snapshot loads, then stop the foreground test with Ctrl+C.' 648 122 270 112 $colors.Green 13
     Add-Box $s 648 250 270 125 $colors.Panel $colors.Border | Out-Null
-    Add-Text $s 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\SYSTEMHealthDashboard\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1" -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser' 662 263 243 105 10 $colors.White | Out-Null
+    Add-Text $s 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\SYSTEMHealthDashboard\SYSTEM-Health-Dashboard-V5.ps1" -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser' 662 263 243 105 10 $colors.White | Out-Null
     Add-Text $s 'If 8765 is occupied, resolve the conflict before starting the service. Confirm the listener is exactly 127.0.0.1:8765 before configuring IIS.' 52 417 850 46 13 $colors.Gold $true | Out-Null
 
     # NSSM install/configure
@@ -168,7 +168,7 @@ try {
         '$nssm = "<APPROVED_NSSM_PATH>\nssm.exe"',
         '$service = "SYSTEMHealthDashboard"',
         '$ps = "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"',
-        '$script = "C:\Program Files\SYSTEMHealthDashboard\SYSTEM-Health-Dashboard-V5-Fixed-Encoding-Navigation.ps1"',
+        '$script = "C:\Program Files\SYSTEMHealthDashboard\SYSTEM-Health-Dashboard-V5.ps1"',
         '& $nssm install $service $ps',
         '& $nssm set $service AppDirectory "C:\Program Files\SYSTEMHealthDashboard"',
         '& $nssm set $service AppParameters ("-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"{0}`" -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser" -f $script)',
