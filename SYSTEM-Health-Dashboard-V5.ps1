@@ -5,7 +5,7 @@
 .DESCRIPTION
   Runs a local HTTP dashboard using Windows PowerShell 5.1+ and HttpListener.
   No internet, external modules, CDN, or remote assets required.
-  Default is loopback-only. LAN mode is opt-in and requires a bearer token.
+  A local sign-in is required. Keep the listener on loopback and publish remotely only through HTTPS IIS.
   The script starts a local web server, opens the dashboard in your browser, and
   refreshes system information every three seconds. Monitoring is read-only;
   maintenance actions run only after you select an action and confirm it.
@@ -16,17 +16,22 @@
   .\SYSTEM-Health-Dashboard-V5.ps1 -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser
   Starts the listener without opening a browser, for use with a service wrapper.
 .PARAMETER ListenAddress
-  Default 127.0.0.1. Use a server's LAN IP or 0.0.0.0 only if you understand firewall exposure.
+  Must be loopback (default 127.0.0.1); use HTTPS IIS for remote LAN access.
 .PARAMETER Port
   Default 8765. If occupied, nearby ports are tried in local mode.
-.PARAMETER AccessToken
-  Required for non-loopback binding. Supply a long random token.
+.PARAMETER CredentialFile
+  Machine-DPAPI-protected password file in an ACL-restricted folder.
+.PARAMETER CredentialAccount
+  Windows identity allowed to read the protected credential file, normally the dashboard service account.
+.PARAMETER InitializeLoginPassword
+  Securely prompts for the login password and stores it in the DPAPI-protected credential file, then exits.
 .PARAMETER NoBrowser
   Do not launch a browser when starting the dashboard (useful for services).
 .EXAMPLE
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\SYSTEM-Health-Dashboard-V5.ps1
 .EXAMPLE
-  .\SYSTEM-Health-Dashboard-V5.ps1 -ListenAddress 192.168.1.20 -Port 8765 -AccessToken "use-a-long-random-secret"
+  .\SYSTEM-Health-Dashboard-V5.ps1 -InitializeLoginPassword
+  Prompts securely and creates an encrypted credential readable by the current identity; use -CredentialAccount for a service identity.
 .EXAMPLE
   Get-Help .\SYSTEM-Health-Dashboard-V5.ps1 -Full
   Displays the complete command help and usage examples.
@@ -39,7 +44,9 @@
 param(
     [string]$ListenAddress = '127.0.0.1',
     [int]$Port = 8765,
-    [string]$AccessToken = '',
+    [string]$CredentialFile = (Join-Path $env:ProgramData 'SYSTEMHealthDashboard\Credentials\login-password.dpapi'),
+    [string]$CredentialAccount = [Security.Principal.WindowsIdentity]::GetCurrent().Name,
+    [switch]$InitializeLoginPassword,
     [switch]$NoBrowser
 )
 
@@ -54,12 +61,111 @@ function Write-Log([string]$Message) {
 function Is-Loopback([string]$Address) {
     return ($Address -eq '127.0.0.1' -or $Address -eq 'localhost' -or $Address -eq '::1')
 }
-if (-not (Is-Loopback $ListenAddress) -and [string]::IsNullOrWhiteSpace($AccessToken)) {
-    Write-Host 'LAN binding requires -AccessToken. Use a long random secret and restrict Windows Firewall access.' -ForegroundColor Red
+if (-not (Is-Loopback $ListenAddress)) {
+    Write-Host 'Sign-in credentials must not be sent over the listener HTTP connection. Bind to loopback and publish through HTTPS IIS.' -ForegroundColor Red
     exit 2
 }
-if (-not (Is-Loopback $ListenAddress)) {
-    Write-Warning 'LAN mode enabled. Dashboard data and maintenance actions are reachable from the network. Restrict access with Windows Firewall and keep your token private.'
+$script:CredentialFile = [IO.Path]::GetFullPath($CredentialFile)
+$script:LoginUsername = 'OperatorMonitor'
+function Set-LoginPassword {
+    $password = Read-Host 'Enter the dashboard password' -AsSecureString
+    if ($password.Length -lt 14) { throw 'Use a unique dashboard passphrase of at least 14 characters.' }
+    $directory = Split-Path -Parent $script:CredentialFile
+    New-Item -ItemType Directory -Path $directory -Force -ErrorAction Stop | Out-Null
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $directoryAcl = Get-Acl -LiteralPath $directory -ErrorAction Stop
+    $directoryAcl.SetAccessRuleProtection($true,$false)
+    foreach ($existingRule in @($directoryAcl.Access)) { [void]$directoryAcl.RemoveAccessRuleSpecific($existingRule) }
+    $inheritance = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $propagation = [Security.AccessControl.PropagationFlags]::None
+    $administrativeRights = [Security.AccessControl.FileSystemRights]::FullControl
+    foreach ($principal in @('SYSTEM','BUILTIN\Administrators',$identity) | Select-Object -Unique) {
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($principal,$administrativeRights,$inheritance,$propagation,'Allow')
+        $directoryAcl.AddAccessRule($rule)
+    }
+    $serviceRule = New-Object Security.AccessControl.FileSystemAccessRule($CredentialAccount,[Security.AccessControl.FileSystemRights]::ReadAndExecute,$inheritance,$propagation,'Allow')
+    $directoryAcl.AddAccessRule($serviceRule)
+    Set-Acl -LiteralPath $directory -AclObject $directoryAcl -ErrorAction Stop
+    Add-Type -AssemblyName System.Security -ErrorAction Stop
+    $passwordBytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-PlainText $password))
+    try {
+        $protectedBytes = [Security.Cryptography.ProtectedData]::Protect($passwordBytes,$null,[Security.Cryptography.DataProtectionScope]::LocalMachine)
+        [Convert]::ToBase64String($protectedBytes) | Set-Content -LiteralPath $script:CredentialFile -Encoding ASCII -ErrorAction Stop
+    } finally { [Array]::Clear($passwordBytes,0,$passwordBytes.Length) }
+    $fileAcl = Get-Acl -LiteralPath $script:CredentialFile -ErrorAction Stop
+    $fileAcl.SetAccessRuleProtection($true,$false)
+    foreach ($existingRule in @($fileAcl.Access)) { [void]$fileAcl.RemoveAccessRuleSpecific($existingRule) }
+    foreach ($principal in @('SYSTEM','BUILTIN\Administrators',$identity) | Select-Object -Unique) {
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($principal,$administrativeRights,'Allow')
+        $fileAcl.AddAccessRule($rule)
+    }
+    $fileServiceRule = New-Object Security.AccessControl.FileSystemAccessRule($CredentialAccount,[Security.AccessControl.FileSystemRights]::Read,'Allow')
+    $fileAcl.AddAccessRule($fileServiceRule)
+    Set-Acl -LiteralPath $script:CredentialFile -AclObject $fileAcl -ErrorAction Stop
+    Write-Host "Encrypted login password saved to $script:CredentialFile; access is restricted to administrators, SYSTEM, and $CredentialAccount." -ForegroundColor Green
+    Write-Warning 'Use a unique, long passphrase. The password is not embedded in this script.'
+}
+function ConvertTo-PlainText([Security.SecureString]$SecureValue) {
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecureValue)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+}
+function Get-LoginPassword {
+    if (-not (Test-Path -LiteralPath $script:CredentialFile -PathType Leaf)) {
+        throw 'Login credential is missing. Run -InitializeLoginPassword from an elevated prompt and set -CredentialAccount to the dashboard service identity.'
+    }
+    Add-Type -AssemblyName System.Security -ErrorAction Stop
+    $protectedBytes = [Convert]::FromBase64String((Get-Content -LiteralPath $script:CredentialFile -Raw -ErrorAction Stop).Trim())
+    $passwordBytes = [Security.Cryptography.ProtectedData]::Unprotect($protectedBytes,$null,[Security.Cryptography.DataProtectionScope]::LocalMachine)
+    try { return [Text.Encoding]::UTF8.GetString($passwordBytes) }
+    finally { [Array]::Clear($passwordBytes,0,$passwordBytes.Length) }
+}
+if ($InitializeLoginPassword) {
+    try { Set-LoginPassword; exit 0 }
+    catch { Write-Host "Could not initialize login password: $($_.Exception.Message)" -ForegroundColor Red; exit 2 }
+}
+try { $script:LoginPassword = Get-LoginPassword }
+catch { Write-Host $_.Exception.Message -ForegroundColor Red; exit 2 }
+$script:Sessions = @{}
+$script:LoginFailureCount = 0
+$script:LoginBlockedUntil = [DateTime]::MinValue
+function Test-FixedTimeString([string]$Expected,[string]$Actual) {
+    if ($null -eq $Actual) { $Actual = '' }
+    $expectedBytes = [Text.Encoding]::UTF8.GetBytes($Expected)
+    $actualBytes = [Text.Encoding]::UTF8.GetBytes($Actual)
+    $difference = $expectedBytes.Length -bxor $actualBytes.Length
+    $length = [math]::Max($expectedBytes.Length,$actualBytes.Length)
+    for ($i=0; $i -lt $length; $i++) {
+        $left = if ($i -lt $expectedBytes.Length) { [int]$expectedBytes[$i] } else { 0 }
+        $right = if ($i -lt $actualBytes.Length) { [int]$actualBytes[$i] } else { 0 }
+        $difference = $difference -bor ($left -bxor $right)
+    }
+    return ($difference -eq 0)
+}
+function Test-Session($Context) {
+    $cookie = $Context.Request.Cookies['SYSTEMHealthSession']
+    if (-not $cookie -or [string]::IsNullOrEmpty($cookie.Value)) { return $false }
+    $sessionToken = $cookie.Value
+    if (-not $script:Sessions.ContainsKey($sessionToken)) { return $false }
+    if ($script:Sessions[$sessionToken] -le [DateTime]::UtcNow) {
+        $script:Sessions.Remove($sessionToken)
+        return $false
+    }
+    $script:Sessions[$sessionToken] = [DateTime]::UtcNow.AddHours(8)
+    return $true
+}
+function New-SessionToken {
+    $bytes = New-Object byte[] 32
+    $generator = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $generator.GetBytes($bytes) } finally { $generator.Dispose() }
+    return [BitConverter]::ToString($bytes).Replace('-','').ToLowerInvariant()
+}
+function Send-Unauthorized($Context) {
+    Send-Response $Context 401 'application/json; charset=utf-8' '{"Ok":false,"Message":"Sign-in required."}'
+}
+function Set-SessionCookie($Context,[string]$Value,[int]$MaxAge) {
+    $secure = if ($Context.Request.Headers['X-Forwarded-Proto'] -eq 'https') { '; Secure' } else { '' }
+    $Context.Response.Headers['Set-Cookie'] = "SYSTEMHealthSession=$Value; Path=/; HttpOnly; SameSite=Strict; Max-Age=$MaxAge$secure"
 }
 
 function Get-PerfValue([string]$Counter) {
@@ -174,6 +280,22 @@ function Invoke-Maintenance([string]$Action) {
     }
 }
 
+$loginHtml = @'
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>Sign in | SYSTEM Health Center</title>
+<style>
+:root{color-scheme:dark;--bg:#050914;--panel:#0b172b;--line:#1a3354;--text:#e8f2ff;--muted:#91a4c1;--blue:#159cff;--cyan:#39d8ff;--red:#ff8797}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:radial-gradient(ellipse at 50% 0,#12305a 0,#080f1d 46%,#050914 100%);color:var(--text);font:15px/1.5 "Segoe UI",Arial,sans-serif}
+.shell{width:min(100%,440px)}.brand{display:flex;align-items:center;gap:12px;margin:0 auto 22px;width:max-content}.logo{width:44px;height:44px;display:grid;place-items:center;border:1px solid #2863a0;border-radius:14px;background:linear-gradient(145deg,#16477f,#0a1a31);color:#9fe0ff;font-size:13px;font-weight:800;letter-spacing:1px;box-shadow:0 0 25px #078fff30}.brand strong{display:block;font-size:14px;letter-spacing:.1em}.brand small{display:block;color:var(--muted);font-size:9px;letter-spacing:.17em}
+.card{padding:clamp(25px,6vw,38px);border:1px solid #1b3558;border-radius:20px;background:linear-gradient(155deg,#0d1b32f5,#091426f7);box-shadow:0 28px 80px #0008,inset 0 1px #ffffff0a}.eyebrow{color:var(--cyan);font-size:10px;font-weight:700;letter-spacing:.2em;text-transform:uppercase}.card h1{margin:8px 0 5px;font-size:27px;letter-spacing:-.04em}.intro{margin:0 0 25px;color:var(--muted);font-size:13px}
+label{display:block;margin:16px 0 7px;color:#c5d6ec;font-size:12px;font-weight:600}.field{position:relative}.field input{width:100%;height:46px;padding:0 13px;border:1px solid #294363;border-radius:9px;outline:none;background:#071020;color:var(--text);font:inherit;transition:border-color .15s,box-shadow .15s}.field input:focus{border-color:var(--blue);box-shadow:0 0 0 3px #159cff25}.field input::placeholder{color:#7185a3}.submit{width:100%;height:46px;margin-top:24px;border:1px solid #28a9ef;border-radius:9px;background:linear-gradient(100deg,#087ed1,#147fe0);color:white;font:inherit;font-weight:700;cursor:pointer;box-shadow:0 8px 22px #087eff30}.submit:hover{filter:brightness(1.12)}.submit:disabled{opacity:.6;cursor:wait}.error{min-height:22px;margin-top:12px;color:var(--red);font-size:12px}.foot{margin:22px 4px 0;color:#778ba7;text-align:center;font-size:11px}.lock{display:inline-flex;align-items:center;gap:7px;margin-top:18px;padding:7px 10px;border:1px solid #1a3856;border-radius:99px;color:#9eb6d3;font-size:10px}
+</style></head><body><main class="shell"><div class="brand"><div class="logo" aria-hidden="true">SM</div><div><strong>SYSTEM HEALTH</strong><small>MONITORING CONSOLE</small></div></div><section class="card" aria-labelledby="loginTitle"><div class="eyebrow">Secure sign-in</div><h1 id="loginTitle">Welcome back</h1><p class="intro">Sign in to view this system’s health dashboard.</p><form id="loginForm"><label for="username">Username</label><div class="field"><input id="username" name="username" autocomplete="username" placeholder="Enter your username" required autofocus></div><label for="password">Password</label><div class="field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required></div><button class="submit" id="submitBtn" type="submit">Sign in</button><div class="error" id="error" role="alert" aria-live="polite"></div></form><div class="lock"><span aria-hidden="true">◆</span> Authorized monitoring access</div></section><p class="foot">SYSTEM Health Center V5 · Local system monitoring</p></main>
+<script>
+const form=document.getElementById('loginForm'),button=document.getElementById('submitBtn'),error=document.getElementById('error');
+form.addEventListener('submit',async event=>{event.preventDefault();button.disabled=true;button.textContent='Verifying…';error.textContent='';try{const response=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:form.username.value,password:form.password.value})});const result=await response.json();if(!response.ok)throw Error(result.Message||'Sign-in failed. Check your username and password.');window.location.replace('/');}catch(e){error.textContent=e.message||'Unable to sign in. Try again.';form.password.value='';form.password.focus();}finally{button.disabled=false;button.textContent='Sign in';}});
+</script></body></html>
+'@
+
 $html = @'
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SYSTEM Health Center V5</title>
@@ -204,10 +326,10 @@ canvas{width:100%;height:230px;display:block}.chart-legend{display:flex;gap:16px
 <button class="nav" type="button" data-page="maintenance">Maintenance</button>
 <button class="nav" type="button" data-page="about">About</button>
 </nav>
-<div class="header-tools"><span class="pill live-status" id="liveStatus"><span class="live-dot" aria-hidden="true"></span><span id="liveLabel">Connecting</span></span><span class="pill" id="lastUpdate">Waiting for sample</span><button class="btn" id="refreshBtn" type="button">Refresh</button></div>
+<div class="header-tools"><span class="pill live-status" id="liveStatus"><span class="live-dot" aria-hidden="true"></span><span id="liveLabel">Connecting</span></span><span class="pill" id="lastUpdate">Waiting for sample</span><button class="btn" id="refreshBtn" type="button">Refresh</button><button class="btn" id="logoutBtn" type="button">Sign out</button></div>
 </header>
 <main><div class="topbar"><div><div class="eyebrow">Real-time Windows health</div><h1 id="pageTitle">System Overview</h1><div class="subtitle" id="machineSub">Connecting to local system...</div></div></div>
-<div class="notice" id="banner">Loading system snapshot. Dashboard data stays on this machine unless you explicitly configure LAN access.</div>
+<div class="notice" id="banner">Loading system snapshot. Remote access should use the approved HTTPS IIS site; the PowerShell listener stays on loopback.</div>
 <section class="page active" id="overview"><div class="grid stats">
 <div class="card"><div class="card-head"><h3>CPU Utilization</h3><span class="status" id="cpuState">Live</span></div><div class="metric"><span id="cpuMetric">N/A</span><small> %</small></div><div class="muted" id="cpuName">Processor</div><div class="bar" id="cpuBar"><span></span></div></div>
 <div class="card"><div class="card-head"><h3>Memory Usage</h3><span class="status" id="ramState">Live</span></div><div class="metric"><span id="ramMetric">N/A</span><small> %</small></div><div class="muted" id="ramDetail">N/A</div><div class="bar" id="ramBar"><span></span></div></div>
@@ -227,7 +349,7 @@ canvas{width:100%;height:230px;display:block}.chart-legend{display:flex;gap:16px
 <div class="card"><div class="card-head"><h3>Windows integrity checks</h3><span class="status warn">Can take minutes</span></div><p class="muted">Read/verify-only scans. They do not intentionally repair files. Keep the console open while a scan runs.</p><div class="actions"><button class="btn" data-action="sfc-verify">SFC verify-only</button><button class="btn" data-action="dism-scan">DISM ScanHealth</button></div></div>
 <div class="card"><div class="card-head"><h3>Action output</h3><span class="muted">Latest response</span></div><div class="alert" id="actionOutput">No maintenance action has run this session.</div></div>
 <div class="card"><div class="card-head"><h3>Recommended operational practice</h3></div><ul class="muted"><li>Capture a baseline before changing configuration.</li><li>Check Event Viewer and Reliability Monitor for recurring faults.</li><li>Use approved change control on production servers.</li><li>Back up data and verify recovery before remediation.</li><li>Do not disable services based on a dashboard alert alone.</li></ul></div></div></section>
-<section class="page" id="about"><div class="grid two"><div class="card"><h3>About this dashboard</h3><p class="muted">SYSTEM Health Center V5 is a self-contained Windows PowerShell and HTML dashboard. The UI, charts, navigation, data API, and actions run locally without external scripts, fonts, or internet access.</p><div class="info-grid"><div class="info"><label>Runtime</label><strong id="runtimeInfo">Windows PowerShell 5.1+</strong></div><div class="info"><label>Refresh</label><strong>3 seconds</strong></div><div class="info"><label>Data storage</label><strong>Live snapshot in memory</strong></div><div class="info"><label>Log file</label><strong id="logPath"></strong></div></div></div><div class="card"><h3>Local or server use</h3><p class="muted">Default address is loopback, so only the same host can open it. To view a Windows Server dashboard from another computer, start the script with a LAN address and token, then configure Windows Firewall to allow only trusted management IPs.</p><div class="notice warn">HttpListener uses HTTP, not TLS. Do not expose this dashboard directly to the internet or an untrusted network. The token is a basic access gate, not enterprise authentication.</div><p class="muted">Supported target: Windows 10/11 and Windows Server with Windows PowerShell 5.1 or PowerShell 7 on Windows. Features vary by OS version, role, permissions, and drivers.</p></div></div></section>
+<section class="page" id="about"><div class="grid two"><div class="card"><h3>About this dashboard</h3><p class="muted">SYSTEM Health Center V5 is a self-contained Windows PowerShell and HTML dashboard. The UI, charts, navigation, data API, and actions run locally without external scripts, fonts, or internet access.</p><div class="info-grid"><div class="info"><label>Runtime</label><strong id="runtimeInfo">Windows PowerShell 5.1+</strong></div><div class="info"><label>Refresh</label><strong>3 seconds</strong></div><div class="info"><label>Data storage</label><strong>Live snapshot in memory</strong></div><div class="info"><label>Log file</label><strong id="logPath"></strong></div></div></div><div class="card"><h3>Local or server use</h3><p class="muted">The listener is restricted to loopback. For LAN viewing, publish it through the approved IIS HTTPS site and keep port 8765 inaccessible to clients.</p><div class="notice warn">The PowerShell listener uses HTTP and is not safe to expose directly. The dashboard password is encrypted for its Windows service identity; replace weak passwords with a unique, long passphrase.</div><p class="muted">Supported target: Windows 10/11 and Windows Server with Windows PowerShell 5.1 or PowerShell 7 on Windows. Features vary by OS version, role, permissions, and drivers.</p></div></div></section>
 <div class="footer"><span>SYSTEM Health Center V5  |  local monitoring only</span><span id="footerHost">Waiting for host data</span></div></main></div>
 <script>
 const pages={overview:'System Overview',performance:'Performance Monitor',storage:'Storage & Disk Health',services:'Windows Services',processes:'Process Monitor',system:'System Information',alerts:'Alerts & Health',maintenance:'Maintenance Control Center',about:'About & Access'};
@@ -237,6 +359,7 @@ document.querySelectorAll('[data-go]').forEach(b=>b.addEventListener('click',()=
 function showPage(id){document.querySelectorAll('.page').forEach(p=>p.classList.toggle('active',p.id===id));document.querySelectorAll('.nav').forEach(n=>{let active=n.dataset.page===id;n.classList.toggle('active',active);if(active)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current');});document.getElementById('pageTitle').textContent=pages[id]||id;}
 function setConnectionState(label,failed){document.getElementById('liveLabel').textContent=label;document.getElementById('liveStatus').classList.toggle('is-error',failed);}
 document.getElementById('refreshBtn').addEventListener('click',refresh);
+document.getElementById('logoutBtn').addEventListener('click',async()=>{try{await fetch('/api/logout',{method:'POST'});}finally{window.location.replace('/');}});
 function esc(v){return String(v??'N/A').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function table(headers,rows){if(!rows||!rows.length)return '<div class="empty">No data available on this system</div>';return '<div style="overflow:auto"><table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td>'+v+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';}
 function statusBadge(s){let t=String(s||'Unknown'),cl=t.toLowerCase()==='running'||t.toLowerCase()==='healthy'?'':t.toLowerCase()==='stopped'?'warn':'warn';return '<span class="status '+cl+'">'+esc(t)+'</span>';}
@@ -253,7 +376,7 @@ let services=(s.Services||[]).map(x=>[esc(x.Name),esc(x.DisplayName),statusBadge
 let proc=(s.Processes||[]).map(x=>[esc(x.Name),esc(x.PID),esc(x.MemoryMB)+' MB',esc(x.CPUSeconds)+' sec']);document.getElementById('processTable').innerHTML=table(['Process','PID','Working set','CPU time'],proc);document.getElementById('processPreview').innerHTML=table(['Process','Memory'],(s.Processes||[]).slice(0,5).map(x=>[esc(x.Name),esc(x.MemoryMB)+' MB']));
 document.getElementById('diskTable').innerHTML=table(['Drive','Volume','File system','Capacity','Free','Used'],(s.Disks||[]).map(d=>[esc(d.Name),esc(d.Label),esc(d.FileSystem),esc(d.SizeGB)+' GB',esc(d.FreeGB)+' GB',statusBadge(d.UsedPct+'% used')]));document.getElementById('physicalTable').innerHTML=table(['Disk','Type','Health','Operational status','Capacity'],(s.PhysicalDisks||[]).map(d=>[esc(d.Name),esc(d.Type),statusBadge(d.Health),esc(d.Status),esc(d.SizeGB)+' GB']));let disks=s.Disks||[];document.getElementById('overviewStorage').innerHTML=disks.length?disks.slice(0,4).map(d=>'<div class="disk-row"><div class="disk-row-head"><strong>'+esc(d.Name)+' - '+esc(d.Label||'Local volume')+'</strong><span>'+esc(d.UsedPct)+'% used</span></div><div class="usage-track'+(Number(d.UsedPct)>=85?' warn':'')+'"><span style="width:'+Math.max(0,Math.min(100,Number(d.UsedPct)||0))+'%"></span></div><div class="muted" style="font-size:10px;margin-top:5px">'+esc(d.FreeGB)+' GB free of '+esc(d.SizeGB)+' GB</div></div>').join(''):'<div class="empty">No fixed volumes found</div>';
 renderAlerts(s);drawChart('overviewChart');drawChart('perfChart');document.getElementById('footerHost').textContent=s.Computer+'  |  '+s.OS+'  |  '+s.Version;document.getElementById('logPath').textContent='ProgramData\\SYSTEMHealthDashboard\\V5.log';}
-async function refresh(){try{let r=await fetch('/api/snapshot',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){setConnectionState('Disconnected',true);document.getElementById('banner').textContent='Dashboard connection error: '+e.message;}}
+async function refresh(){try{let r=await fetch('/api/snapshot',{cache:'no-store'});if(r.status===401){window.location.replace('/');return;}if(!r.ok)throw Error('HTTP '+r.status);render(await r.json());}catch(e){setConnectionState('Disconnected',true);document.getElementById('banner').textContent='Dashboard connection error: '+e.message;}}
 async function runAction(action,button){let labels={'flush-dns':'Flush DNS cache','open-temp':'Open TEMP folder','network-report':'Create network report','sfc-verify':'SFC verify-only','dism-scan':'DISM ScanHealth'};if(!confirm('Run action: '+labels[action]+'?\\n\\nThis action may open a folder or run a Windows diagnostic.'))return;button.disabled=true;button.textContent='Running…';document.getElementById('actionOutput').textContent='Running '+labels[action]+'…';try{let r=await fetch('/api/action',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action})});let j=await r.json();document.getElementById('actionOutput').textContent=j.Message||'Action finished.';document.getElementById('actionOutput').className='alert '+(j.Ok?'good':'warn');}catch(e){document.getElementById('actionOutput').textContent='Action failed: '+e.message;}finally{button.disabled=false;button.textContent=labels[action];}}
 document.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>runAction(b.dataset.action,b)));refresh();setInterval(refresh,3000);window.addEventListener('resize',()=>{if(snap){drawChart('overviewChart');drawChart('perfChart');}});
 </script></body></html>
@@ -285,7 +408,6 @@ if (-not $bound) {
     exit 1
 }
 $url = "http://${prefixAddress}:$actualPort/"
-if (-not (Is-Loopback $ListenAddress)) { $url += '?token=' + [Uri]::EscapeDataString($AccessToken) }
 Write-Log "Dashboard started at $url"
 Write-Host ''
 Write-Host ' SYSTEM HEALTH CENTER V5 ' -ForegroundColor Cyan
@@ -293,43 +415,73 @@ Write-Host " URL: $url" -ForegroundColor Green
 Write-Host " Log: $script:LogPath"
 Write-Host ' Keep this PowerShell window open. Press Ctrl+C to stop.'
 Write-Host ''
-if (Is-Loopback $ListenAddress) {
-    if (-not $NoBrowser) {
-        try { Start-Process $url } catch { Write-Host "Open this URL manually: $url" -ForegroundColor Yellow }
-    }
-} else {
-    Write-Host 'LAN mode: open the URL from a trusted remote browser. Configure firewall allow-listing first.' -ForegroundColor Yellow
+if (-not $NoBrowser) {
+    try { Start-Process $url } catch { Write-Host "Open this URL manually: $url" -ForegroundColor Yellow }
 }
 try {
     while ($listener.IsListening) {
         $context = $listener.GetContext()
         try {
             $path = $context.Request.Url.AbsolutePath
-            $tokenOk = $true
-            if (-not (Is-Loopback $ListenAddress)) {
-                $tokenOk = ($context.Request.Headers['X-PCHealth-Token'] -eq $AccessToken)
-                # Token is accepted via header for API. For the initial HTML, a query token is allowed then stored in session JS.
-                if ($path -eq '/' -and $context.Request.QueryString['token'] -eq $AccessToken) { $tokenOk=$true }
+            if ($path -eq '/api/login') {
+                if ($context.Request.HttpMethod -ne 'POST') { Send-Response $context 405 'application/json; charset=utf-8' '{"Ok":false,"Message":"POST required"}'; continue }
+                if ([DateTime]::UtcNow -lt $script:LoginBlockedUntil) {
+                    $context.Response.Headers['Retry-After'] = [string][math]::Ceiling(($script:LoginBlockedUntil-[DateTime]::UtcNow).TotalSeconds)
+                    Send-Response $context 429 'application/json; charset=utf-8' '{"Ok":false,"Message":"Too many sign-in attempts. Try again later."}'
+                    continue
+                }
+                if ($context.Request.ContentLength64 -lt 0 -or $context.Request.ContentLength64 -gt 8192) { Send-Response $context 413 'application/json; charset=utf-8' '{"Ok":false,"Message":"Sign-in request is too large."}'; continue }
+                $loginBody = Read-RequestBody $context.Request
+                if ($loginBody.Length -gt 8192) { Send-Response $context 413 'application/json; charset=utf-8' '{"Ok":false,"Message":"Sign-in request is too large."}'; continue }
+                try { $loginRequest = $loginBody | ConvertFrom-Json -ErrorAction Stop }
+                catch { Send-Response $context 400 'application/json; charset=utf-8' '{"Ok":false,"Message":"Invalid sign-in request."}'; continue }
+                $userValid = [string]::Equals([string]$loginRequest.username,$script:LoginUsername,[StringComparison]::Ordinal)
+                $passwordValid = Test-FixedTimeString $script:LoginPassword ([string]$loginRequest.password)
+                if (-not ($userValid -and $passwordValid)) {
+                    $script:LoginFailureCount++
+                    if ($script:LoginFailureCount -ge 5) {
+                        $script:LoginFailureCount = 0
+                        $script:LoginBlockedUntil = [DateTime]::UtcNow.AddMinutes(5)
+                    }
+                        Write-Log 'Rejected dashboard sign-in attempt.'
+                    Send-Response $context 401 'application/json; charset=utf-8' '{"Ok":false,"Message":"Sign-in failed. Check your username and password."}'
+                    continue
+                }
+                $script:LoginFailureCount = 0
+                $script:LoginBlockedUntil = [DateTime]::MinValue
+                $sessionToken = New-SessionToken
+                $script:Sessions[$sessionToken] = [DateTime]::UtcNow.AddHours(8)
+                Set-SessionCookie $context $sessionToken 28800
+                Send-Response $context 200 'application/json; charset=utf-8' '{"Ok":true}'
+                continue
             }
-            if (-not $tokenOk) { Send-Response $context 401 'text/plain; charset=utf-8' 'Unauthorized. Provide the configured access token.'; continue }
+            $authenticated = Test-Session $context
+            if ($path -eq '/api/logout') {
+                if ($context.Request.HttpMethod -ne 'POST') { Send-Response $context 405 'application/json; charset=utf-8' '{"Ok":false,"Message":"POST required"}'; continue }
+                if (-not $authenticated) { Send-Unauthorized $context; continue }
+                $sessionCookie = $context.Request.Cookies['SYSTEMHealthSession']
+                if ($sessionCookie) { $script:Sessions.Remove($sessionCookie.Value) }
+                Set-SessionCookie $context '' 0
+                Send-Response $context 200 'application/json; charset=utf-8' '{"Ok":true}'
+                continue
+            }
             switch ($path) {
                 '/' {
-                    $page = $html
-                    if (-not (Is-Loopback $ListenAddress)) {
-                        $tokenJs = [System.Web.HttpUtility]::JavaScriptStringEncode($AccessToken)
-                        $page = $page.Replace("async function refresh(){", "const accessToken='$tokenJs';\nhistory.replaceState(null,'',location.pathname);\nasync function refresh(){")
-                        $page = $page.Replace("fetch('/api/snapshot',{cache:'no-store'})", "fetch('/api/snapshot',{cache:'no-store',headers:{'X-PCHealth-Token':accessToken}})")
-                        $page = $page.Replace("headers:{'Content-Type':'application/json'}", "headers:{'Content-Type':'application/json','X-PCHealth-Token':accessToken}")
-                    }
-                    Send-Response $context 200 'text/html; charset=utf-8' $page
+                    if ($authenticated) { Send-Response $context 200 'text/html; charset=utf-8' $html }
+                    else { Send-Response $context 200 'text/html; charset=utf-8' $loginHtml }
                 }
                 '/api/snapshot' {
+                    if (-not $authenticated) { Send-Unauthorized $context; continue }
+                    if ($context.Request.HttpMethod -ne 'GET') { Send-Response $context 405 'application/json; charset=utf-8' '{"Ok":false,"Message":"GET required"}'; continue }
                     $json = Get-SystemSnapshot | ConvertTo-Json -Depth 6 -Compress
                     Send-Response $context 200 'application/json; charset=utf-8' $json
                 }
                 '/api/action' {
+                    if (-not $authenticated) { Send-Unauthorized $context; continue }
                     if ($context.Request.HttpMethod -ne 'POST') { Send-Response $context 405 'application/json; charset=utf-8' '{"Ok":false,"Message":"POST required"}'; continue }
+                    if ($context.Request.ContentLength64 -lt 0 -or $context.Request.ContentLength64 -gt 2048) { Send-Response $context 413 'application/json; charset=utf-8' '{"Ok":false,"Message":"Action request is too large."}'; continue }
                     $body = Read-RequestBody $context.Request
+                    if ($body.Length -gt 2048) { Send-Response $context 413 'application/json; charset=utf-8' '{"Ok":false,"Message":"Action request is too large."}'; continue }
                     $req = $body | ConvertFrom-Json -ErrorAction Stop
                     $result = Invoke-Maintenance ([string]$req.action)
                     Send-Response $context 200 'application/json; charset=utf-8' ($result | ConvertTo-Json -Compress)

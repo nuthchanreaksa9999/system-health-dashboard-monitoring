@@ -4,7 +4,7 @@ Operator procedure for installing the dashboard as a Windows service and making 
 
 > **Scope:** This deployment monitors the single Windows host where the dashboard service runs. It does not collect health information from every AD user's computer or from a server fleet.
 >
-> **Security boundary:** Keep the PowerShell listener on `127.0.0.1:8765`. Users connect only to the HTTPS IIS site with Windows Authentication and AD group authorization. For viewer-only access, IIS must deny `/api/action`; hiding the page's maintenance controls is not sufficient. The backend does not receive each viewer's AD identity, and any action that reaches it runs as the service identity.
+> **Security boundary:** Keep the PowerShell listener on `127.0.0.1:8765`. Users connect only to the HTTPS IIS site with Windows Authentication and AD group authorization, then sign in to the dashboard as `OperatorMonitor`. The shared dashboard password is encrypted with machine DPAPI and ACL-restricted; use a unique, long passphrase, not a common or reused password. For viewer-only access, IIS must deny `/api/action`; hiding the page's maintenance controls is not sufficient. The backend does not receive each viewer's AD identity, and any action that reaches it runs as the service identity.
 >
 > **Isolation:** This deployment package is separate from the dashboard runtime. The active `SYSTEM-Health-Dashboard-V5.ps1` in the project root is the source to stage on the approved server; this runbook does not require editing it. Older `PC-`-named scripts and the legacy PC-branded deck are not deployment targets.
 
@@ -19,6 +19,8 @@ Replace every angle-bracket placeholder with an approved value before running co
 | Domain NetBIOS name | `<DOMAIN>` |
 | Dedicated service identity | `<DOMAIN>\<SERVICE_ACCOUNT>` (or approved gMSA) |
 | AD viewer security group | `<DOMAIN>\<DASHBOARD_VIEWER_GROUP>` |
+| Dashboard application username | `OperatorMonitor` (shared application sign-in; IIS still authenticates individual AD users) |
+| Protected dashboard credential | `%ProgramData%\SYSTEMHealthDashboard\Credentials\login-password.dpapi` (do not copy or store the plaintext password) |
 | Dashboard source path approved by change control | `<APPROVED_SOURCE_PATH>\SYSTEM-Health-Dashboard-V5.ps1` |
 | Approved NSSM executable | `<APPROVED_NSSM_PATH>\nssm.exe` |
 | Public IIS DNS name | `<DASHBOARD_FQDN>` |
@@ -122,6 +124,19 @@ icacls $logRoot
 
 **Expected result:** The active dashboard file is staged in the protected install folder. Administrators and `SYSTEM` have full control; the service identity has read/execute on the install folder and modify access only to the log folder. If your organization manages ACLs centrally, apply the equivalent approved ACLs and verify them rather than overriding policy.
 
+### Initialize the dashboard sign-in password
+
+From the elevated deployment session, initialize the application password once. The script prompts securely; the value is encrypted with machine DPAPI and the credential directory is limited to administrators, `SYSTEM`, and the approved service identity. Do not put the password in a command, script, change record, or this runbook. Because the password is shared, use a unique passphrase of at least 14 characters and rely on IIS Windows Authentication for individual AD authorization and audit.
+
+```powershell
+$scriptPath = Join-Path $installRoot 'SYSTEM-Health-Dashboard-V5.ps1'
+$powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+& $powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath -CredentialAccount $serviceAccount -InitializeLoginPassword
+if ($LASTEXITCODE -ne 0) { throw 'Dashboard login credential initialization failed; do not start the service.' }
+```
+
+Run the prompt as an administrator on the same host, and verify that the service account named in `$serviceAccount` is correct. If the password must be changed, stop the service and repeat this initialization with the new passphrase.
+
 ### Reserve the exact loopback URL
 
 Still elevated, register the HTTP.sys URL prefix for the exact service identity, then inspect the reservation:
@@ -168,13 +183,23 @@ Start-Service -Name SYSTEMHealthDashboard
 Get-Service -Name SYSTEMHealthDashboard
 & $nssm status SYSTEMHealthDashboard
 Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8765 -State Listen
-(Invoke-WebRequest -Uri 'http://127.0.0.1:8765/' -UseBasicParsing).StatusCode
-$snapshot = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/snapshot'
+$loginPage = Invoke-WebRequest -Uri 'http://127.0.0.1:8765/' -UseBasicParsing
+$loginPage.StatusCode
+try { Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/snapshot' -ErrorAction Stop }
+catch { if ([int]$_.Exception.Response.StatusCode -ne 401) { throw }; 'Unauthenticated snapshot correctly denied.' }
+$credential = Get-Credential -UserName 'OperatorMonitor' -Message 'Dashboard application sign-in'
+$plainPassword = [Net.NetworkCredential]::new('', $credential.Password).Password
+$dashboardSession = New-Object Microsoft.PowerShell.Commands.WebRequestSession
+try {
+    $loginBody = @{ username = $credential.UserName; password = $plainPassword } | ConvertTo-Json -Compress
+    Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -WebSession $dashboardSession
+    $snapshot = Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/snapshot' -WebSession $dashboardSession
+} finally { $plainPassword = $null; $loginBody = $null }
 $snapshot | Select-Object Computer,OS,Timestamp
 Get-Content -LiteralPath (Join-Path $logRoot 'V5.log') -Tail 30
 ```
 
-**Expected result:** Service status is `Running`, NSSM reports `SERVICE_RUNNING`, the listener is bound to `127.0.0.1:8765`, the page returns HTTP `200`, the snapshot includes this server's computer/OS and timestamp, and `V5.log` contains a start entry. These checks are local to the server; a successful test does not yet publish browser access.
+**Expected result:** Service status is `Running`, NSSM reports `SERVICE_RUNNING`, the listener is bound to `127.0.0.1:8765`, the unauthenticated page returns the sign-in form, `/api/snapshot` returns `401` before sign-in, and the authenticated snapshot includes this server's computer/OS and timestamp. `V5.log` contains a start entry. These checks are local to the server; a successful test does not yet publish browser access.
 
 ### Service troubleshooting and gate
 
@@ -183,7 +208,7 @@ Get-Content -LiteralPath (Join-Path $logRoot 'V5.log') -Tail 30
 - **Port is occupied or log shows a different port:** The script can try following ports if `8765` becomes busy. Stop the service, identify the owner with `Get-NetTCPConnection -LocalPort 8765 -State Listen`, resolve the conflict with the server owner, and restart. Do not proceed to IIS while the listener is not exactly `127.0.0.1:8765`; do not silently point IIS at a fallback port.
 - **Local request fails:** Confirm `Get-Service` is `Running`, NSSM has not restarted repeatedly, the URL ACL matches the service identity, and the log reports the listener start. If needed, stop the service before an approved foreground diagnostic, then stop that diagnostic with `Ctrl+C` before restarting the service.
 
-**Gate:** Do not configure IIS to proxy until the service runs under the approved identity and `http://127.0.0.1:8765/` plus `/api/snapshot` pass locally on the server.
+**Gate:** Do not configure IIS to proxy until the service runs under the approved identity, the sign-in page loads locally, unauthenticated API requests are denied, and `/api/snapshot` succeeds with an authenticated session.
 
 ## Phase 3 — Publish through IIS for AD viewers
 
@@ -197,9 +222,10 @@ On the IIS server, use Server Manager or the organization's approved configurati
 
 1. Create a dedicated IIS site and physical root at `<IIS_SITE_PATH>`. Grant the site's application-pool identity read access to the site files; keep write access limited to administrators/deployment automation.
 2. Add an HTTPS binding on port `443` for host name `<DASHBOARD_FQDN>` and select the certificate with thumbprint `<CERTIFICATE_THUMBPRINT>`. Publish no plain-HTTP binding. Confirm the full certificate chain is trusted by intended client workstations and define a renewal owner.
-3. In the site's **Authentication** settings, disable **Anonymous Authentication** and enable **Windows Authentication**. Configure Windows integrated authentication providers only as approved by the AD/IIS team.
+3. In the site's **Authentication** settings, disable **Anonymous Authentication** and enable **Windows Authentication**. Configure Windows integrated authentication providers only as approved by the AD/IIS team. Users first authenticate as members of the AD viewer group, then use the dashboard's shared `OperatorMonitor` sign-in form; the dashboard never collects AD passwords.
 4. In **Authorization Rules**, allow `<DOMAIN>\<DASHBOARD_VIEWER_GROUP>` and deny other users. The `web.config` below expresses this order; if the IIS Authorization section is locked, configure the equivalent in IIS Manager or ask the server administrator to delegate/unlock it. Do not remove authentication to work around a locked section.
-5. Confirm the site's physical root has the configuration below. Replace the sample host regex and AD group with approved values. In the regular expression, escape dots in the DNS name (for example, `health\.corp\.example\.com`). Merge with any existing site configuration rather than overwriting unrelated settings.
+5. At the IIS server level, allow URL Rewrite to set the `HTTP_X_FORWARDED_PROTO` server variable; the proxy rule below sets it to `https` so the app marks its session cookie `Secure`. If policy-managed configuration prevents this, have the IIS owner configure the equivalent safely before proceeding.
+6. Confirm the site's physical root has the configuration below. Replace the sample host regex and AD group with approved values. In the regular expression, escape dots in the DNS name (for example, `health\.corp\.example\.com`). Merge with any existing site configuration rather than overwriting unrelated settings.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -226,6 +252,9 @@ On the IIS server, use Server Manager or the organization's approved configurati
                   statusDescription="Maintenance actions are disabled for viewers." />
         </rule>
         <rule name="SYSTEM dashboard reverse proxy" stopProcessing="true">
+          <serverVariables>
+            <set name="HTTP_X_FORWARDED_PROTO" value="https" />
+          </serverVariables>
           <match url="(.*)" />
           <conditions>
             <add input="{HTTP_HOST}" pattern="^health\.example\.com$" />
@@ -240,14 +269,14 @@ On the IIS server, use Server Manager or the organization's approved configurati
 </configuration>
 ```
 
-The deny rule is intentionally first and matches `/api/action` without depending on the HTTP method; it therefore blocks both the dashboard's `POST` action and other requests to that path before the catch-all proxy. Keep the approved AD allow rule before the deny-all rule. `HTTP_HOST` is checked against the selected IIS host; the reverse proxy preserves the request path and query string while forwarding only to loopback.
+The deny rule is intentionally first and matches `/api/action` without depending on the HTTP method; it therefore blocks both the dashboard's `POST` action and other requests to that path before the catch-all proxy. Keep the approved AD allow rule before the deny-all rule. `HTTP_HOST` is checked against the selected IIS host; the reverse proxy preserves the request path and query string while forwarding only to loopback. The server-level URL Rewrite allow-list must include `HTTP_X_FORWARDED_PROTO` for the HTTPS marker rule.
 
 ### Enable ARR proxy and restrict network paths
 
 1. In IIS Manager, select the **server** node → **Application Request Routing Cache** → **Server Proxy Settings** → enable **Proxy** → **Apply**. URL Rewrite rules do not proxy until ARR proxying is enabled.
 2. Confirm URL Rewrite and ARR are installed and that site-level configuration is permitted. If IIS returns configuration error `500.19`, have the IIS administrator review section locking and the site's delegated configuration; do not remove the security settings.
 3. On the host and network firewalls, allow HTTPS `443` only from `<APPROVED_CLIENT_SUBNETS>` according to policy. Do not add an inbound rule for `8765`; the dashboard must remain bound to `127.0.0.1`.
-4. Ensure users browse only to `https://<DASHBOARD_FQDN>/`. Do not publish the backend port or use the dashboard's LAN/token mode.
+4. Ensure users browse only to `https://<DASHBOARD_FQDN>/`. Do not publish the backend port or expose the PowerShell listener directly over HTTP.
 
 ### Validate authorized, unauthorized, and blocked requests
 
@@ -301,11 +330,14 @@ Use the approved operations account and change process. The service has no autom
 Get-Service -Name SYSTEMHealthDashboard
 & '<APPROVED_NSSM_PATH>\nssm.exe' status SYSTEMHealthDashboard
 Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8765 -State Listen
-Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/snapshot' | Select-Object Computer,OS,Timestamp
+$loginPage = Invoke-WebRequest -Uri 'http://127.0.0.1:8765/' -UseBasicParsing
+$loginPage.StatusCode
+try { Invoke-RestMethod -Uri 'http://127.0.0.1:8765/api/snapshot' -ErrorAction Stop }
+catch { if ([int]$_.Exception.Response.StatusCode -ne 401) { throw }; 'Unauthenticated API correctly denied.' }
 Get-Content -LiteralPath (Join-Path $env:ProgramData 'SYSTEMHealthDashboard\V5.log') -Tail 40
 ```
 
-Expected healthy results: service `Running`, NSSM `SERVICE_RUNNING`, exactly the expected loopback listener, a fresh local snapshot for `<SERVER_HOSTNAME>`, and a recent start entry in the log. If an approved restart is needed, use:
+Expected healthy results: service `Running`, NSSM `SERVICE_RUNNING`, exactly the expected loopback listener, the local login page returning `200`, the unauthenticated API returning `401`, and a recent start entry in the log. Use the authenticated snapshot check from Phase 2 when verifying host data. If an approved restart is needed, use:
 
 ```powershell
 Restart-Service -Name SYSTEMHealthDashboard
@@ -318,15 +350,15 @@ Use `Stop-Service` only for approved maintenance or rollback; restart the servic
 
 | Symptom | Checks and recovery |
 | --- | --- |
-| Service stopped or repeatedly restarting | Check the account's service logon right, NSSM configuration, URL ACL, folder ACLs, port ownership, Service Control Manager events, and the last lines of `V5.log`; correct the cause before starting again. |
+| Service stopped or repeatedly restarting | Check the account's service logon right, NSSM configuration, URL ACL, credential-file ACL and machine-DPAPI access, folder ACLs, port ownership, Service Control Manager events, and the last lines of `V5.log`; correct the cause before starting again. |
 | Log is missing or stale | Confirm the service can modify `%ProgramData%\SYSTEMHealthDashboard`, confirm the service is running, and inspect its startup message. Do not create a broad write grant. |
 | Port `8765` unavailable or listener moved | Identify the listener owner, follow the approved conflict-resolution process, stop/restart the dashboard, and confirm the exact `127.0.0.1:8765` binding before IIS use. Never expose a fallback port to the network. |
-| IIS shows `401` / `403` for the dashboard page | Separate expected deny behavior (`/api/action` and non-member users) from unexpected page denials; check group membership, integrated sign-in policy, URL Authorization, and the correct site configuration. |
+| IIS shows `401` / `403` for the dashboard page | Separate expected deny behavior (`/api/action` and non-member users) from the app's sign-in failures; check group membership, integrated sign-in policy, URL Authorization, and the correct site configuration. |
 | IIS shows `500.19` or `502` | Have the IIS owner check locked sections/modules and ARR proxy enablement; verify the backend is healthy on loopback before editing rewrite rules. |
 | HTTPS trust warning | Stop user access until the certificate binding, hostname, expiry, full trust chain, and client trust are corrected by the certificate owner. |
 | Log grows beyond retention policy | Archive/rotate only under the approved retention process; coordinate a service stop if required and retain records per incident/change policy. |
 
-Do not expose the dashboard listener directly, switch it to LAN/token mode, or grant administrator/`LocalSystem` rights as a troubleshooting shortcut.
+Do not expose the dashboard listener directly over HTTP or grant administrator/`LocalSystem` rights as a troubleshooting shortcut.
 
 ### Rollback procedure
 
@@ -356,7 +388,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Create-PC-Health-Dashb
 ## Completion criteria
 
 - [ ] The service runs automatically as the approved least-privilege identity and remains bound to `127.0.0.1:8765`.
-- [ ] The local dashboard and snapshot API respond on the server; the expected host name is shown.
+- [ ] The local login page loads; unauthenticated API access returns `401`; an authenticated session retrieves the expected host snapshot.
 - [ ] Approved AD viewers can use the trusted HTTPS IIS URL; users outside the allow-list are denied.
 - [ ] The network cannot reach backend port `8765`; IIS is the only remote entry point.
 - [ ] Viewer-only `POST /api/action` returns `403` and does not execute maintenance actions.

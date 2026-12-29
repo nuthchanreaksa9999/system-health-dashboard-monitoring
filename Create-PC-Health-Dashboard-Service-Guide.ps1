@@ -119,7 +119,7 @@ try {
     Add-Box $s 758 150 165 145 $colors.Panel $colors.Border | Out-Null
     Add-Text $s 'WINDOWS' 772 168 137 25 15 $colors.Green $true 2 | Out-Null
     Add-Text $s 'CIM / WMI`nCPU, memory, disks`nProcesses, services' 772 207 137 72 12 $colors.White $false 2 | Out-Null
-    Add-Card $s 'IMPORTANT TRUST BOUNDARY' 'This service reports only its own Windows host; it does not collect every AD user computer. The backend does not authorize browser identities, so any unblocked action runs with service-account permissions.' 72 340 816 110 $colors.Gold 14
+    Add-Card $s 'IMPORTANT TRUST BOUNDARY' 'This service reports only its own Windows host; it does not collect every AD user computer. IIS authenticates AD users, then the app requires its shared OperatorMonitor sign-in; actions run with service-account permissions.' 72 340 816 110 $colors.Gold 13
 
     # Prerequisites
     $s = New-GuideSlide $presentation '2. Prepare before installation' 'Do not install this on a production jump server until the server and identity teams approve the design.'
@@ -128,7 +128,7 @@ try {
     Add-Card $s 'APPROVED WRAPPER' 'Use an organization-approved NSSM build from a trusted source; verify its signature/hash and keep it in a protected folder.' 638 118 278 145 $colors.Green 12
     Add-Card $s 'DASHBOARD FILE' 'Copy SYSTEM-Health-Dashboard-V5.ps1 to a stable, administrator-writable / service-readable folder.' 42 285 278 145 $colors.Cyan 12
     Add-Card $s 'HTTP.SYS ACCESS' 'Reserve http://127.0.0.1:8765/ for the service identity with netsh http add urlacl. Do not grant a broad wildcard reservation.' 340 285 278 145 $colors.Blue 12
-    Add-Card $s 'REMOTE AD USERS' 'For browser access, IIS needs HTTPS, Windows Authentication, URL Authorization, URL Rewrite, ARR, and a dedicated AD viewer group.' 638 285 278 145 $colors.Gold 12
+    Add-Card $s 'REMOTE AD USERS' 'IIS needs HTTPS, Windows Authentication, URL Authorization, URL Rewrite, ARR, and a dedicated AD viewer group. Users also sign in to the dashboard app.' 638 285 278 145 $colors.Gold 12
     Add-Text $s 'The PowerShell listener uses HTTP. Never publish port 8765 directly to a network or the Internet.' 48 452 870 28 14 $colors.Red $true | Out-Null
 
     # Prepare folders
@@ -145,8 +145,8 @@ try {
     Add-Text $s ([string]::Join([Environment]::NewLine,$prepareCommands)) 62 163 512 118 11 $colors.White | Out-Null
     Add-Text $s "Grant the service account Modify only on the log folder; keep the program folder read/execute for the service identity and writable only by administrators." 62 293 510 61 12 $colors.Muted | Out-Null
     Add-Text $s "icacls `$logs /grant `"DOMAIN\<SERVICE_ACCOUNT>:(OI)(CI)M`"" 62 369 512 43 11 $colors.Gold $true | Out-Null
-    Add-Card $s "IMAGE GUIDE: FOLDER ROLES" "C:\Program Files\SYSTEMHealthDashboard`n  Script files - administrator write, service read/execute`n`nC:\ProgramData\SYSTEMHealthDashboard`n  V5.log - service account modify, admins full control" 625 124 290 205 $colors.Green 12
-    Add-Card $s "ACCOUNT NOTE" "Use the exact wrapper account. If using a gMSA, follow the AD team procedure for host installation and service logon; do not put a service password in this guide or a script." 625 351 290 96 $colors.Gold 12
+    Add-Card $s "IMAGE GUIDE: FOLDER ROLES" "C:\Program Files\SYSTEMHealthDashboard`n  Script files - administrator write, service read/execute`n`nC:\ProgramData\SYSTEMHealthDashboard`n  V5.log - service account modify`n  Credentials - machine DPAPI + restricted ACL" 625 124 290 205 $colors.Green 11
+    Add-Card $s "ACCOUNT NOTE" "Use the exact wrapper account. Initialize the app password from an elevated prompt with -InitializeLoginPassword -CredentialAccount <SERVICE_ACCOUNT>. Never put the password in the guide or script." 625 351 290 96 $colors.Gold 10
 
     # URL ACL and smoke test
     $s = New-GuideSlide $presentation "4. Reserve the local listener and smoke-test" "Create the URL reservation before starting under a non-administrator service identity."
@@ -156,7 +156,7 @@ try {
     Add-Card $s '2  VERIFY RESERVATION' 'Confirm the URL ACL exists. If it already exists, have the server administrator review its owner before changing it.' 345 122 270 112 $colors.Cyan 13
     Add-Box $s 345 250 270 125 $colors.Panel $colors.Border | Out-Null
     Add-Text $s "netsh http show urlacl url=http://127.0.0.1:8765/" 361 281 240 55 11 $colors.White | Out-Null
-    Add-Card $s '3  TEST AS SERVICE IDENTITY' 'Run the same PowerShell command/configuration that the service will use. Open the local URL on the server, confirm a snapshot loads, then stop the foreground test with Ctrl+C.' 648 122 270 112 $colors.Green 13
+    Add-Card $s '3  TEST AS SERVICE IDENTITY' 'Run the service command. Open the local URL, confirm the login page appears, then sign in and verify the host snapshot before stopping with Ctrl+C.' 648 122 270 112 $colors.Green 12
     Add-Box $s 648 250 270 125 $colors.Panel $colors.Border | Out-Null
     Add-Text $s 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Program Files\SYSTEMHealthDashboard\SYSTEM-Health-Dashboard-V5.ps1" -ListenAddress 127.0.0.1 -Port 8765 -NoBrowser' 662 263 243 105 10 $colors.White | Out-Null
     Add-Text $s 'If 8765 is occupied, resolve the conflict before starting the service. Confirm the listener is exactly 127.0.0.1:8765 before configuring IIS.' 52 417 850 46 13 $colors.Gold $true | Out-Null
@@ -191,7 +191,7 @@ try {
     Add-Text $s 'Use approved account / gMSA setup. Do not store passwords in this deck.' 91 274 331 46 11 $colors.Gold | Out-Null
     Add-Box $s 307 337 61 28 $colors.PanelLight $colors.Border | Out-Null
     Add-Text $s 'Apply' 309 344 56 16 10 $colors.White $false 2 | Out-Null
-    Add-Card $s 'START AND CHECK' 'Start-Service SYSTEMHealthDashboard`nGet-Service SYSTEMHealthDashboard`nnssm status SYSTEMHealthDashboard`n`nOpen http://127.0.0.1:8765/ on the server and confirm fresh data appears.' 514 128 400 160 $colors.Green 13
+    Add-Card $s 'START AND CHECK' 'Start-Service SYSTEMHealthDashboard`nGet-Service SYSTEMHealthDashboard`nnssm status SYSTEMHealthDashboard`n`nOpen http://127.0.0.1:8765/, sign in as OperatorMonitor, and confirm fresh data appears.' 514 128 400 160 $colors.Green 12
     Add-Card $s 'RESTART BEHAVIOR' 'Configure Recovery in Services (or NSSM exit policy) according to server standards. A wrapper restart is for process failures, not a substitute for monitoring logs and service health.' 514 312 400 123 $colors.Blue 12
     Add-Text $s 'If the service cannot start, check service logon rights, URL ACL ownership, folder permissions, port usage, and V5.log.' 55 460 855 28 13 $colors.Gold $true | Out-Null
 
@@ -209,12 +209,12 @@ try {
     Add-Text $s 'SERVICE' 742 157 164 24 15 $colors.Green $true 2 | Out-Null
     Add-Text $s 'http://127.0.0.1:8765`nNo inbound firewall rule' 742 196 164 52 12 $colors.White $false 2 | Out-Null
     Add-Card $s 'VIEWER-ONLY SECURITY CONTROL' 'Add an IIS Rewrite deny rule for ^api/action/?$ before the reverse-proxy rule and confirm POST to /api/action returns 403. Hiding the UI button is not a security control.' 74 320 812 108 $colors.Red 14
-    Add-Text $s 'IIS controls who can reach the site, but this script does not identify browser users to its backend. All backend work runs as the service account.' 82 451 800 34 12 $colors.Gold $true | Out-Null
+    Add-Text $s 'After the IIS AD sign-in, the dashboard also requires the shared OperatorMonitor app login. IIS still identifies individual AD users; backend work runs as the service account.' 82 451 800 34 11 $colors.Gold $true | Out-Null
 
     # Verify
     $s = New-GuideSlide $presentation '8. Verify access, behavior, and boundaries' 'Test from the server and from a separate workstation before sharing the URL.'
-    Add-Card $s 'LOCAL SERVICE' '[ ] Service status is Running`n[ ] http://127.0.0.1:8765/ loads locally`n[ ] /api/snapshot returns JSON`n[ ] V5.log updates in ProgramData`n[ ] Service starts after a planned reboot' 43 123 416 185 $colors.Green 13
-    Add-Card $s 'AUTHORIZED AD USER' '[ ] HTTPS certificate is trusted`n[ ] Approved group member can sign in`n[ ] Dashboard refreshes and shows expected host`n[ ] Viewer account cannot reach maintenance action (403)' 501 123 416 185 $colors.Blue 13
+    Add-Card $s 'LOCAL SERVICE' '[ ] Service status is Running`n[ ] Login page loads on loopback`n[ ] Snapshot is 401 before sign-in`n[ ] Authenticated sign-in loads JSON`n[ ] V5.log updates in ProgramData' 43 123 416 185 $colors.Green 12
+    Add-Card $s 'AUTHORIZED AD USER' '[ ] HTTPS certificate is trusted`n[ ] AD group member passes IIS sign-in`n[ ] OperatorMonitor app login succeeds`n[ ] Dashboard refreshes for expected host`n[ ] Viewer action is blocked (403)' 501 123 416 185 $colors.Blue 12
     Add-Card $s 'UNAUTHORIZED / NETWORK' '[ ] User outside group is denied`n[ ] Port 8765 cannot be reached remotely`n[ ] IIS is the only network entry point`n[ ] Firewall scope matches server policy' 43 332 416 130 $colors.Cyan 13
     Add-Card $s 'SAFE OPERATIONS' '[ ] Do not run as LocalSystem or an administrator without an approved need`n[ ] Review logs and access with the server owner`n[ ] Change control before upgrades / rollback' 501 332 416 130 $colors.Gold 12
 
@@ -222,7 +222,7 @@ try {
     $s = New-GuideSlide $presentation '9. Operate and troubleshoot' 'Use Services or the approved wrapper commands; collect the application log before changing configuration.'
     Add-Card $s 'SERVICE CONTROL' 'Restart-Service SYSTEMHealthDashboard`nStop-Service SYSTEMHealthDashboard`nStart-Service SYSTEMHealthDashboard`nGet-Service SYSTEMHealthDashboard`n`nUse elevated PowerShell only for administration.' 43 123 416 166 $colors.Blue 13
     Add-Card $s 'LOG REVIEW' 'Get-Content "$env:ProgramData\SYSTEMHealthDashboard\V5.log" -Tail 40`n`nLog folder: C:\ProgramData\SYSTEMHealthDashboard`nCheck Windows Event Viewer for service-wrapper or Service Control Manager errors.' 501 123 416 166 $colors.Cyan 12
-    Add-Card $s 'LISTENER DOES NOT START' 'Check port 8765 and existing URL ACLs. Resolve the conflict and restart; do not continue until the listener is exactly 127.0.0.1:8765.' 43 315 416 131 $colors.Gold 12
+    Add-Card $s 'LISTENER DOES NOT START' 'Check port 8765, URL ACLs, and the machine-DPAPI credential file ACL for the service identity. Resolve the issue; require 127.0.0.1:8765.' 43 315 416 131 $colors.Gold 12
     Add-Card $s 'IIS PAGE FAILS' 'Check IIS auth / authorization, rewrite rule order, ARR proxy enablement, TLS binding, and that the backend service is Running on 127.0.0.1:8765.' 501 315 416 131 $colors.Red 12
 
     # Rollback
@@ -235,7 +235,7 @@ try {
 
     # Final checklist and references
     $s = New-GuideSlide $presentation '11. Deployment hand-off checklist' 'Document the service owner, account, approved wrapper version, IIS URL, and rollback steps in your change record.'
-    Add-Card $s 'DONE WHEN' '[ ] Service starts automatically and survives sign-out`n[ ] Listener is only 127.0.0.1:8765`n[ ] IIS HTTPS + Windows Authentication + AD group tested`n[ ] Maintenance endpoint denied for viewer-only use`n[ ] Port 8765 is not exposed to the network`n[ ] Operations owner and rollback are recorded' 45 122 535 250 $colors.Green 13
+    Add-Card $s 'DONE WHEN' '[ ] Service starts automatically and survives sign-out`n[ ] Listener is only 127.0.0.1:8765`n[ ] IIS HTTPS + AD group and app login tested`n[ ] Credential file ACL is restricted`n[ ] Viewer-only maintenance endpoint returns 403`n[ ] Port 8765 is not network-exposed' 45 122 535 250 $colors.Green 12
     Add-Card $s 'REFERENCES' 'Detailed procedure:`nSYSTEM-Health-Dashboard-Deployment-Runbook.md`n`nMicrosoft: netsh HTTP / URL ACL`nlearn.microsoft.com/windows-server/administration/windows-commands/netsh-http`n`nMicrosoft: Log on as a service`nlearn.microsoft.com/windows/security/threat-protection/security-policy-settings/log-on-as-a-service`n`nNSSM commands: nssm.cc/commands' 613 122 302 250 $colors.Blue 10
     Add-Text $s 'Deployment is an internal IT change. Validate the account, firewall, TLS, IIS rules, and wrapper package with your server/security teams.' 57 409 850 48 14 $colors.Gold $true | Out-Null
 
