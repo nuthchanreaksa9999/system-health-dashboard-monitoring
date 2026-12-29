@@ -1,6 +1,6 @@
 # SYSTEM Health Dashboard Form Login
 
-This guide explains how to initialize and use the dashboard's browser sign-in form. For the complete Windows service and IIS installation procedure, see [SYSTEM-Health-Dashboard-Deployment-Runbook.md](SYSTEM-Health-Dashboard-Deployment-Runbook.md).
+This guide explains how to initialize and use the dashboard's browser sign-in form. For installing IIS on Windows 11 and a local smoke test, see [IIS-Windows-11-Installation-README.md](IIS-Windows-11-Installation-README.md). For friendly internal DNS names and IIS reverse-proxy setup, see [IIS-Reverse-Proxy-Setup-README.md](IIS-Reverse-Proxy-Setup-README.md). For the complete Windows service and production IIS installation procedure, see [SYSTEM-Health-Dashboard-Deployment-Runbook.md](SYSTEM-Health-Dashboard-Deployment-Runbook.md).
 
 ## How sign-in works
 
